@@ -3,7 +3,7 @@
 from dataclasses import replace
 import hashlib
 import json
-from typing import Iterable
+from typing import Callable, Iterable
 
 from bladder_cure_grad.cavity_zero_mask.service import CavityZeroMasker
 from bladder_cure_grad.cure_eta_accum.service import CureEtaAccumulator
@@ -14,7 +14,12 @@ from bladder_cure_grad.undercure_arbiter.service import UndercureArbiter
 from bladder_cure_grad.vulcan_ledger_wal.contracts import FrozenPolicyError, PolicySnapshot
 from bladder_cure_grad.vulcan_ledger_wal.service import VulcanLedgerStore
 
-from .contracts import AuditTrailReport, BatchPipelineConfig, ReconciliationRecord
+from .contracts import (
+    AuditTrailReport,
+    BatchPipelineConfig,
+    BatchPipelineEvaluation,
+    ReconciliationRecord,
+)
 
 
 class CureAuditCoordinator:
@@ -36,10 +41,33 @@ class CureAuditCoordinator:
         self._accumulator = accumulator or CureEtaAccumulator()
         self._arbiter = arbiter or UndercureArbiter()
         self._reconciliations: dict[str, ReconciliationRecord] = {}
+        self._rollback_listeners: list[Callable[[str, dict], None]] = []
+        self._stream_manager: object | None = None
 
     @property
     def ledger(self) -> VulcanLedgerStore:
         return self._ledger
+
+    @property
+    def config(self) -> BatchPipelineConfig:
+        return self._config
+
+    @property
+    def stream_manager(self):
+        """Lazily created break-stream resumption manager bound to this coordinator."""
+        if self._stream_manager is None:
+            from bladder_cure_grad.stream_resume.service import StreamResumeManager
+
+            self._stream_manager = StreamResumeManager(coordinator=self)
+        return self._stream_manager
+
+    def add_rollback_listener(self, listener: Callable[[str, dict], None]) -> None:
+        """Register a callback invoked after a policy rollback commits (e.g. stream voiding)."""
+        self._rollback_listeners.append(listener)
+
+    def _notify_rollback(self, target_version: str, result: dict) -> None:
+        for listener in tuple(self._rollback_listeners):
+            listener(target_version, result)
 
     def _compute_payload_digest(
         self, batch_id: str, press_id: str, policy_version: str, reduction_digest: str, valid_count: int
@@ -53,12 +81,12 @@ class CureAuditCoordinator:
         ).encode("utf-8")
         return hashlib.sha256(raw).hexdigest()[:24]
 
-    def process_and_commit(
+    def evaluate_batch(
         self, *, batch_id: str, press_id: str, samples: Iterable[CuringProbeSample],
         window_start_ms: int, window_end_ms: int, expected_revision: int | None = None,
         policy_version: str | None = None, micro_batch_size: int | None = None,
-    ) -> ReconciliationRecord:
-        """Run full thermal curing pipeline and commit idempotently with reconciliation."""
+    ) -> BatchPipelineEvaluation:
+        """Run the full deterministic pipeline without committing; shared by one-shot and stream paths."""
         active_policy = self._ledger.active_policy()
         target_policy = policy_version or active_policy.policy_version
         if target_policy != active_policy.policy_version or active_policy.frozen:
@@ -85,13 +113,40 @@ class CureAuditCoordinator:
         payload_digest = self._compute_payload_digest(
             batch_id, press_id, active_policy.policy_version, reduction.reduction_digest, reduction.valid_count
         )
+        return BatchPipelineEvaluation(
+            batch_id=batch_id, press_id=press_id, expected_revision=exp_rev, chunk_sz=chunk_sz,
+            active_policy=active_policy, checkpoint=checkpoint, window_config=win_cfg, plan=plan,
+            masked=masked, reduction=reduction, grad_micro=grad_micro, grad_single=grad_single,
+            decision=decision, payload_digest=payload_digest,
+        )
+
+    def process_and_commit(
+        self, *, batch_id: str, press_id: str, samples: Iterable[CuringProbeSample],
+        window_start_ms: int, window_end_ms: int, expected_revision: int | None = None,
+        policy_version: str | None = None, micro_batch_size: int | None = None,
+    ) -> ReconciliationRecord:
+        """Run full thermal curing pipeline and commit idempotently with reconciliation."""
+        ev = self.evaluate_batch(
+            batch_id=batch_id, press_id=press_id, samples=samples,
+            window_start_ms=window_start_ms, window_end_ms=window_end_ms,
+            expected_revision=expected_revision, policy_version=policy_version,
+            micro_batch_size=micro_batch_size,
+        )
+        active_policy = ev.active_policy
+        decision = ev.decision
+        checkpoint = ev.checkpoint
+        plan = ev.plan
+        masked = ev.masked
+        reduction = ev.reduction
+        grad_micro = ev.grad_micro
+
         next_w = grad_micro.updated_weights if decision.accepted else checkpoint.weights
         next_b = grad_micro.updated_bias if decision.accepted else checkpoint.bias
         next_eta = grad_micro.next_cumulative_eta if decision.accepted else checkpoint.cumulative_eta
 
         receipt = self._ledger.commit_batch(
             batch_id=batch_id, press_id=press_id, policy_version=active_policy.policy_version,
-            expected_revision=exp_rev, payload_digest=payload_digest, verdict=decision.verdict,
+            expected_revision=ev.expected_revision, payload_digest=ev.payload_digest, verdict=decision.verdict,
             cure_eq=decision.effective_cure_eq, new_weights=next_w, new_bias=next_b, cumulative_eta=next_eta,
         )
         if receipt.status == "deduplicated" and batch_id in self._reconciliations:
@@ -103,13 +158,33 @@ class CureAuditCoordinator:
             accepted=decision.accepted, raw_count=plan.total_raw, valid_count=masked.valid_count,
             rejected_count=len(plan.rejected), padding_count=masked.padding_count,
             sentinel_count=masked.sentinel_count, non_finite_count=masked.non_finite_count,
-            pre_cure_eq=grad_single.batch_cure_eq, post_cure_eq=decision.effective_cure_eq,
+            pre_cure_eq=ev.grad_single.batch_cure_eq, post_cure_eq=decision.effective_cure_eq,
             parity_delta=decision.parity_delta, quarantined_cavities=decision.quarantined_cavities,
             downweighted_cavities=decision.downweighted_cavities, checkpoint_id=receipt.checkpoint_id,
             reduction_digest=reduction.reduction_digest, frozen_flag=False,
         )
         self._reconciliations[batch_id] = record
         return record
+
+    # -- Break-stream resumption delegates (see bladder_cure_grad.stream_resume) --
+
+    def open_stream_session(self, **kwargs):
+        """Open a断流续传 session via the lazily bound stream manager."""
+        return self.stream_manager.open_session(**kwargs)
+
+    def submit_stream_segment(self, segment, **kwargs):
+        """Submit one resumable segment; retries with the same segment take effect once."""
+        return self.stream_manager.submit_segment(segment, **kwargs)
+
+    def finalize_stream_session(self, batch_id: str, **kwargs):
+        """Assemble the complete stream and settle the whole-mold cure exactly once."""
+        return self.stream_manager.finalize(batch_id, **kwargs)
+
+    def stream_session(self, batch_id: str):
+        return self.stream_manager.get_session(batch_id)
+
+    def stream_alarms(self, batch_id: str):
+        return self.stream_manager.alarms(batch_id)
 
     def publish_policy(self, policy: PolicySnapshot, expected_revision: int | None = None) -> PolicySnapshot:
         rev = expected_revision if expected_revision is not None else self._ledger.current_revision()
@@ -121,6 +196,7 @@ class CureAuditCoordinator:
         for bid in res.get("frozen_batches", ()):
             if bid in self._reconciliations:
                 self._reconciliations[bid] = replace(self._reconciliations[bid], commit_status="frozen", frozen_flag=True)
+        self._notify_rollback(target_version, res)
         return res
 
     def retract_batch(self, batch_id: str, expected_revision: int | None = None, reason: str = "late_retraction") -> dict:

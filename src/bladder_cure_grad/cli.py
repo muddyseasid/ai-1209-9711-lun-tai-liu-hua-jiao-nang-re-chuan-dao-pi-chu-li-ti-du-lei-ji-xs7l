@@ -11,6 +11,7 @@ from .cavity_fuzz_bench.service import CavityFuzzBenchRunner
 from .cure_audit_trail.service import CureAuditCoordinator
 from .http_api import create_http_server
 from .press_cycle_in.contracts import CuringProbeSample, CycleWindowConfig
+from .stream_resume import run_stream_resume_replay
 from .vulcan_ledger_wal.contracts import PolicySnapshot
 from .vulcan_ledger_wal.service import VulcanLedgerStore
 
@@ -106,6 +107,13 @@ def run_fault_replay() -> dict:
     }
 
 
+def run_stream_replay() -> dict:
+    """Execute deterministic break-stream resumption scenarios."""
+    cases = run_stream_resume_replay()
+    all_passed = all(bool(c.get("passed")) for c in cases)
+    return {"all_passed": all_passed, "cases": cases}
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="bladder_cure_grad",
@@ -121,6 +129,13 @@ def build_parser() -> argparse.ArgumentParser:
     bench_p.add_argument("--batch-size", type=int, default=50, help="Micro-batch size")
 
     sub.add_parser("fault-replay", aliases=["fuzz"], help="Run deterministic fault-replay checks")
+
+    stream_p = sub.add_parser(
+        "stream-replay",
+        aliases=["stream"],
+        help="Run break-stream resumption parity, retry-once, alarm-update, and rollback scenarios",
+    )
+    stream_p.add_argument("--json", action="store_true", help="Emit JSON report (default)")
 
     serve_p = sub.add_parser("serve", help="Start HTTP API server")
     serve_p.add_argument("--host", default="0.0.0.0", help="Bind host")
@@ -148,6 +163,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command in {"fault-replay", "fuzz"}:
         out = run_fault_replay()
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        return 0 if out["all_passed"] else 1
+
+    if args.command in {"stream-replay", "stream"}:
+        out = run_stream_replay()
         print(json.dumps(out, indent=2, ensure_ascii=False))
         return 0 if out["all_passed"] else 1
 
